@@ -45,10 +45,10 @@ The code uses a local embedding model. Its first use downloads model files; a Ge
 ```bash
 git clone https://github.com/evantofu/Claims-Rules-MCP.git
 cd Claims-Rules-MCP/typescript
-npm install
+npm ci
 ```
 
-This repository does not currently include a TypeScript lockfile, so use `npm install` rather than `npm ci`.
+The TypeScript service has a committed lockfile (`typescript/package-lock.json`), so `npm ci` installs the exact dependency versions it records. Use `npm install` only when you mean to add or update dependencies, and commit the updated lockfile.
 
 ### 2. Start the MCP server
 

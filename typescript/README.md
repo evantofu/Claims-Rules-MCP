@@ -11,7 +11,7 @@ This directory contains the TypeScript MCP server used by [Claims AI Agent](http
 From this directory:
 
 ```bash
-npm install
+npm ci
 PORT=5000 npm start
 ```
 
