@@ -48,7 +48,14 @@ interface Modifier {
   auto_apply: boolean;
 }
 
-interface CptRule {
+export interface PayerEvidenceEntry {
+  coverage: string;
+  cost_share?: string;
+  note: string;
+  pdf_reference: string;
+}
+
+export interface CptRule {
   description: string;
   category: string;
   eligibility: {
@@ -62,10 +69,11 @@ interface CptRule {
   denial_triggers: DenialTrigger[];
   requires_prior_auth: boolean;
   commonly_billed_with: string[];
+  payer_evidence?: Record<string, PayerEvidenceEntry>;
   notes: string;
 }
 
-interface CmsRules {
+export interface CmsRules {
   meta: Record<string, unknown>;
   cpt_codes: Record<string, CptRule>;
 }
@@ -101,6 +109,40 @@ const getCmsRules = (): CmsRules => {
   }
   return cmsRulesCache;
 };
+
+// ---------------------------------------------------------------------------
+// Payer Evidence (cms_rules.json)
+// ---------------------------------------------------------------------------
+
+/**
+ * Payer names that map to a payer_evidence key in cms_rules.json, after
+ * normalizePayer. Medicare Advantage plans set their own policies, so they
+ * are deliberately not mapped to "medicare".
+ */
+const PAYER_EVIDENCE_ALIASES: Record<string, string[]> = {
+  medicare: ["medicare", "cms", "original_medicare", "medicare_part_b"],
+  bcbs: ["bcbs", "blue_cross_blue_shield", "blue_cross_and_blue_shield"],
+};
+
+export const resolvePayerEvidenceKey = (
+  rule: CptRule,
+  payerName: string,
+): string | null => {
+  const normalized = normalizePayer(payerName);
+  const keys = Object.keys(rule.payer_evidence ?? {});
+  for (const key of keys) {
+    const aliases = PAYER_EVIDENCE_ALIASES[key] ?? [key];
+    if (key === normalized || aliases.includes(normalized)) return key;
+  }
+  return null;
+};
+
+/** Splits a pdf_reference string into its individual references, unchanged. */
+export const splitReferences = (pdfReference: string): string[] =>
+  pdfReference
+    .split(";")
+    .map((ref) => ref.trim())
+    .filter((ref) => ref.length > 0);
 
 // ---------------------------------------------------------------------------
 // Chroma Query
@@ -255,7 +297,7 @@ const checkEligibility = (
  * Designed to be parseable as plain text — no JSON in the response
  * so the agent can embed it naturally in a clinical billing note.
  */
-const formatResponse = (params: {
+export const formatResponse = (params: {
   cptCode: string;
   payerName: string;
   cmsRule: CptRule;
@@ -321,12 +363,39 @@ const formatResponse = (params: {
   }
   lines.push("");
 
+  // Payer evidence from cms_rules.json, verbatim so the agent can quote it
+  const evidenceKey = resolvePayerEvidenceKey(cmsRule, payerName);
+  const evidence = evidenceKey ? cmsRule.payer_evidence?.[evidenceKey] : undefined;
+  if (evidenceKey && evidence) {
+    lines.push(
+      `--- PAYER EVIDENCE (rules/cms_rules.json → cpt_codes.${cptCode}.payer_evidence.${evidenceKey}) ---`,
+    );
+    lines.push(`Coverage: ${evidence.coverage}`);
+    if (evidence.cost_share) lines.push(`Cost share: ${evidence.cost_share}`);
+    lines.push(`Note: "${evidence.note}"`);
+    lines.push("References:");
+    for (const ref of splitReferences(evidence.pdf_reference)) {
+      lines.push(`  - ${ref}`);
+    }
+  } else {
+    lines.push("--- PAYER EVIDENCE (rules/cms_rules.json) ---");
+    const available = Object.keys(cmsRule.payer_evidence ?? {});
+    lines.push(
+      `No payer_evidence entry for "${payerName}" on CPT ${cptCode}. ` +
+      (available.length > 0
+        ? `Entries exist for: ${available.join(", ")}. `
+        : "") +
+      "Payer coverage was not checked.",
+    );
+  }
+  lines.push("");
+
   // Payer-specific PDF evidence
-  lines.push("--- PAYER-SPECIFIC EVIDENCE ---");
+  lines.push("--- PAYER POLICY PDF EXCERPTS (vectordb) ---");
   if (pdfEvidence.length === 0) {
     lines.push(
-      `No payer-specific PDF evidence found for ${payerName}. ` +
-      `Add ${payerName} policy PDFs to the pdfs/ directory and re-run ingest.ts.`,
+      `No policy PDF excerpts found for ${payerName}. ` +
+      `Ingest ${payerName} policy PDFs with ingest.ts to add them.`,
     );
   } else {
     for (let i = 0; i < pdfEvidence.length; i++) {
