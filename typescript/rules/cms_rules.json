@@ -90,7 +90,7 @@
           "pdf_reference": "BCBS Preventive Care Coverage Policy \u2014 Adult Preventive Services; BCBS Modifier 59 Billing Guidelines"
         }
       },
-      "notes": "Primary code for Tamera's encounter. Age 42, established patient, BCBS. Expect 96127 x2 \u2014 modifier 59 required."
+      "notes": "Primary code for the example encounter: established patient, age 42, BCBS. Expect 96127 x2 \u2014 modifier 59 required."
     },
     "90686": {
       "description": "Influenza virus vaccine, quadrivalent (IIV4), preservative free, 0.5mL dosage, for intramuscular use",
@@ -136,7 +136,7 @@
         "90471",
         "99396"
       ],
-      "notes": "Tamera received influenza seasonal injectable preservative free. Maps to 90686. Must pair with 90471.",
+      "notes": "Example: a note documenting influenza seasonal injectable preservative free maps to 90686. Must pair with 90471.",
       "payer_evidence": {
         "medicare": {
           "coverage": "covered",
@@ -179,7 +179,7 @@
           "trigger": "Confused with 90715 (Tdap) \u2014 different indication and code",
           "severity": "high",
           "logic_type": "hard_stop",
-          "action": "Confirm from clinical note: Td (no pertussis) = 90714. Tdap (with pertussis) = 90715. Tamera's note says td (adult) \u2014 maps to 90714."
+          "action": "Confirm from clinical note: Td (no pertussis) = 90714. Tdap (with pertussis) = 90715. Example: a note that says td (adult) maps to 90714."
         }
       ],
       "requires_prior_auth": false,
@@ -188,7 +188,7 @@
         "90686",
         "99396"
       ],
-      "notes": "Tamera received td (adult) 5 lf tetanus toxoid preservative free. Maps to 90714. Must use 90472 since 90686 also billed same date.",
+      "notes": "Example: a note documenting td (adult) 5 lf tetanus toxoid preservative free maps to 90714. Must use 90472 since 90686 also billed same date.",
       "payer_evidence": {
         "medicare": {
           "coverage": "covered",
@@ -225,7 +225,7 @@
           "trigger": "No documented health risk assessment instrument in clinical note",
           "severity": "high",
           "logic_type": "documentation_gap",
-          "action": "Flag for human review. Must reference a validated tool (e.g., PHQ-2, health risk appraisal). Tamera's note references PHQ-2 \u2014 sufficient if linked."
+          "action": "Flag for human review. Must reference a validated tool (e.g., PHQ-2, health risk appraisal). Example: a note that references PHQ-2 is sufficient if linked."
         }
       ],
       "requires_prior_auth": false,
@@ -233,7 +233,7 @@
         "99396",
         "96127"
       ],
-      "notes": "Tamera's note documents PHQ-2 administration. Supports 99420 but verify BCBS bundling policy via vectordb before submitting.",
+      "notes": "Example: a note documenting PHQ-2 administration supports 99420 but verify BCBS bundling policy via vectordb before submitting.",
       "payer_evidence": {
         "medicare": {
           "coverage": "plan_dependent",
@@ -271,13 +271,13 @@
           "trigger": "Billed more than once on same date without modifier 59 on second unit",
           "severity": "high",
           "logic_type": "modifier_required",
-          "action": "Auto-apply modifier 59 to second instance of 96127. Tamera's note documents depression screening x2 \u2014 this trigger is expected to fire."
+          "action": "Auto-apply modifier 59 to second instance of 96127. Example: a note documenting depression screening x2 triggers this."
         },
         {
           "trigger": "No scoring documentation in clinical note",
           "severity": "medium",
           "logic_type": "documentation_gap",
-          "action": "Flag for human review. PHQ-2 score must be recorded. Tamera's note lists PHQ-2 [reported] \u2014 verify score is captured."
+          "action": "Flag for human review. PHQ-2 score must be recorded. Example: a note listing PHQ-2 [reported] needs the score captured."
         },
         {
           "trigger": "Billed without a corresponding preventive or E&M code",
@@ -303,7 +303,7 @@
           "pdf_reference": "BCBS Behavioral Health Coding Guidelines; BCBS Modifier 59 Billing Guidelines"
         }
       },
-      "notes": "Key code for the Modifier 59 demo. Tamera has depression screening x2 on same date. Second instance requires modifier 59. This is the centerpiece denial predictor scenario."
+      "notes": "Key code for the Modifier 59 demo. In the example encounter, depression screening is performed x2 on the same date. Second instance requires modifier 59. This is the centerpiece denial predictor scenario."
     },
     "90471": {
       "description": "Immunization administration; 1 vaccine (single or combination vaccine/toxoid)",
