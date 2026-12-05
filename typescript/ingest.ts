@@ -10,7 +10,13 @@
  * utility only. The MCP server only reads from Chroma — it never writes.
  *
  * Usage:
- *   npx tsx ingest.ts
+ *   npx tsx ingest.ts <folder> [--payer <name>]
+ *
+ *   Ingests every .pdf directly inside <folder> and tags each chunk with the
+ *   payer name. The payer defaults to the folder's name, so keeping one folder
+ *   per payer (pdfs/bcbs, pdfs/aetna, ...) needs no flag:
+ *     npx tsx ingest.ts pdfs/bcbs
+ *     npx tsx ingest.ts ~/Downloads/policies --payer "Blue Shield of California"
  *
  * Prerequisites:
  *   npm install pdfjs-dist chromadb @xenova/transformers
@@ -21,6 +27,7 @@
 
 import * as fs from "fs";
 import * as path from "path";
+import { parseArgs } from "util";
 import { chunkPdf, PdfPage, Chunk } from "./chunker";
 import { reassemblePageText, TextItem } from "./pdf-text";
 import {
@@ -28,12 +35,12 @@ import {
   getEmbedding,
   getTokenCounter,
 } from "./embedding";
+import { normalizePayer } from "./payer";
 
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
 
-const PDFS_DIR = path.resolve(__dirname, "./pdfs");
 const VECTORDB_DIR = path.resolve(__dirname, "./vectordb");
 const CHROMA_COLLECTION_NAME = "payer_policies";
 
@@ -87,13 +94,15 @@ const extractPagesFromPdf = async (filePath: string): Promise<PdfPage[]> => {
 
 /**
  * Stores chunks in Chroma with embeddings and citation metadata.
- * Chunks previously stored for the same PDF are deleted first, so re-running
- * after a chunking change leaves no stale chunks behind.
+ * Chunks previously stored for the same PDF and payer are deleted first, so
+ * re-running after a chunking change leaves no stale chunks behind.
  */
 const storeChunksInChroma = async (
   chunks: Chunk[],
   pdfName: string,
+  payer: string,
 ): Promise<void> => {
+  const payerKey = normalizePayer(payer);
   const { ChromaClient } = await import("chromadb");
 
   const client = new ChromaClient({ host: "localhost", port: 8000 });
@@ -104,7 +113,20 @@ const storeChunksInChroma = async (
     metadata: { description: "Payer policy PDF chunks for denial prediction" },
   });
 
-  await collection.delete({ where: { sourcePdf: pdfName } });
+  // Remove this PDF's earlier chunks for the same payer, plus any stored
+  // before payer metadata existed, so a re-run leaves no stale chunks.
+  const existing = await collection.get({
+    where: { sourcePdf: pdfName },
+    include: ["metadatas"] as never,
+  });
+  const staleIds = existing.ids.filter((_, index) => {
+    const storedKey = existing.metadatas[index]?.["payerKey"];
+    return storedKey === undefined || storedKey === payerKey;
+  });
+  if (staleIds.length > 0) {
+    await collection.delete({ ids: staleIds });
+    console.log(`  Removed ${staleIds.length} previously stored chunks`);
+  }
 
   console.log(`  Embedding and storing ${chunks.length} chunks...`);
 
@@ -125,7 +147,7 @@ const storeChunksInChroma = async (
       if (!chunk) continue;
 
       // Position in the whole PDF, so repeated section titles cannot collide.
-      const id = `${pdfName}__${i + j}`;
+      const id = `${payerKey}__${pdfName}__${i + j}`;
       const embedding = await getEmbedding(chunk.content);
 
       ids.push(id);
@@ -137,6 +159,8 @@ const storeChunksInChroma = async (
         sectionTitle: chunk.metadata.sectionTitle,
         chunkIndex: chunk.metadata.chunkIndex,
         totalChunks: chunk.metadata.totalChunks,
+        payer,
+        payerKey,
       });
     }
 
@@ -154,14 +178,37 @@ const storeChunksInChroma = async (
 // Main
 // ---------------------------------------------------------------------------
 
+const USAGE = "Usage: npx tsx ingest.ts <folder> [--payer <name>]";
+
+const parseCli = (): { folder: string; payer: string } => {
+  const { values, positionals } = parseArgs({
+    options: { payer: { type: "string" } },
+    allowPositionals: true,
+  });
+
+  const folderArg = positionals[0];
+  if (!folderArg || positionals.length > 1) {
+    console.error(USAGE);
+    process.exit(1);
+  }
+
+  const folder = path.resolve(folderArg);
+  const payer = (values.payer ?? path.basename(folder)).trim();
+  if (!normalizePayer(payer)) {
+    console.error("ERROR: payer name is empty. Pass --payer <name>.");
+    process.exit(1);
+  }
+
+  return { folder, payer };
+};
+
 const main = async (): Promise<void> => {
   console.log("=== Payer Policy Ingestion Pipeline ===\n");
 
-  if (!fs.existsSync(PDFS_DIR)) {
-    console.error(`ERROR: pdfs/ directory not found at ${PDFS_DIR}`);
-    console.error(
-      "Create the directory and add your payer PDFs before running.",
-    );
+  const { folder, payer } = parseCli();
+
+  if (!fs.existsSync(folder) || !fs.statSync(folder).isDirectory()) {
+    console.error(`ERROR: folder not found: ${folder}`);
     process.exit(1);
   }
 
@@ -171,18 +218,20 @@ const main = async (): Promise<void> => {
   }
 
   const pdfFiles = fs
-    .readdirSync(PDFS_DIR)
+    .readdirSync(folder)
     .filter((file) => file.toLowerCase().endsWith(".pdf"));
 
   if (pdfFiles.length === 0) {
-    console.error("ERROR: No PDF files found in pdfs/ directory.");
+    console.error(`ERROR: No PDF files found in ${folder}.`);
     process.exit(1);
   }
 
-  console.log(`Found ${pdfFiles.length} PDF(s) to ingest:\n`);
+  console.log(
+    `Found ${pdfFiles.length} PDF(s) in ${folder} for payer "${payer}":\n`,
+  );
 
   for (const pdfFile of pdfFiles) {
-    const filePath = path.join(PDFS_DIR, pdfFile);
+    const filePath = path.join(folder, pdfFile);
     console.log(`Processing: ${pdfFile}`);
 
     try {
@@ -197,7 +246,7 @@ const main = async (): Promise<void> => {
       });
       console.log(`  Produced ${chunks.length} chunks`);
 
-      await storeChunksInChroma(chunks, pdfFile);
+      await storeChunksInChroma(chunks, pdfFile, payer);
 
       console.log(`  ✓ Done: ${pdfFile}\n`);
     } catch (error) {

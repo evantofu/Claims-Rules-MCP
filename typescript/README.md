@@ -29,13 +29,13 @@ Discover the tools and call `GetPayerRequirements` with `cptCode`, `payerName`, 
 
 ### 3. Add policy evidence
 
-Start Chroma at `localhost:8000`, place source PDFs in `pdfs/`, and run:
+Start Chroma at `localhost:8000` and ingest one folder of PDFs per payer:
 
 ```bash
-npx tsx ingest.ts
+npx tsx ingest.ts <folder> [--payer <name>]
 ```
 
-This populates the `payer_policies` collection with embeddings and citation metadata. The first embedding call may download the local model. Missing or outdated policy documents limit the returned evidence.
+This populates the `payer_policies` collection with embeddings, citation metadata, and the payer name (the folder name unless `--payer` is given). Pass `payerFilter` to `GetPayerRequirements` to search only that payer's PDFs. The first embedding call may download the local model. Missing or outdated policy documents limit the returned evidence.
 
 ## Development
 

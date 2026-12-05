@@ -87,13 +87,14 @@ The ingestion and query code expect Chroma at `localhost:8000`. See the [Chroma 
 
 ### 4. Index policy documents
 
-Place policy PDFs in `typescript/pdfs/`. With Chroma running, open another terminal in `Claims-Rules-MCP/typescript` and run:
+Put each payer's policy PDFs in a folder of their own. With Chroma running, open another terminal in `Claims-Rules-MCP/typescript` and run the script once per folder:
 
 ```bash
-npx tsx ingest.ts
+npx tsx ingest.ts pdfs/bcbs                       # payer name defaults to the folder name, "bcbs"
+npx tsx ingest.ts ~/policies/aetna --payer Aetna  # or name the payer explicitly
 ```
 
-The ingestion script extracts text, creates chunks with citation metadata, embeds them locally, and upserts them into the `payer_policies` collection. Ingestion and querying must use the same embedding model. Review document dates and payer relevance before treating retrieved text as applicable evidence.
+The ingestion script extracts text, creates chunks sized to the embedding model's 256-token input, embeds them locally, and stores them in the `payer_policies` collection with citation metadata and the payer name. Re-running it for a folder replaces that payer's earlier chunks for the same files. `GetPayerRequirements` accepts an optional `payerFilter` to search only one payer's PDFs; the comparison ignores case and punctuation. Ingestion and querying must use the same embedding model. Review document dates and payer relevance before treating retrieved text as applicable evidence.
 
 ## Available tools
 

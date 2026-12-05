@@ -27,6 +27,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { formatCitation, Chunk } from "../chunker";
 import { getEmbedding } from "../embedding";
+import { normalizePayer } from "../payer";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -111,12 +112,16 @@ const getCmsRules = (): CmsRules => {
  * Uses getEmbedding from embedding.ts, the same model ingest.ts uses;
  * mismatched models produce meaningless scores.
  *
+ * When payerFilter is given, only chunks ingested for that payer
+ * (ingest.ts --payer, compared after normalizePayer) are searched.
+ *
  * Returns TOP_K_RESULTS chunks with their citation metadata.
  */
 
-const queryChroma = async (
+export const queryChroma = async (
   cptCode: string,
   payerName: string,
+  payerFilter?: string,
 ): Promise<{ content: string; citation: string }[]> => {
 
   try {
@@ -149,6 +154,9 @@ const collection = await client.getCollection({
     const results = await collection.query({
       queryEmbeddings: [queryEmbedding],
       nResults: TOP_K_RESULTS,
+      ...(payerFilter
+        ? { where: { payerKey: normalizePayer(payerFilter) } }
+        : {}),
       include: ["documents", "metadatas"] as any,
     });
 
@@ -379,9 +387,17 @@ class PayerRequirementsTool implements IMcpTool {
               "Used to run age-based eligibility checks against CMS rules.",
             )
             .optional(),
+          payerFilter: z
+            .string()
+            .describe(
+              "Optional. Only search policy PDFs ingested for this payer " +
+              "(the --payer name given to ingest.ts, case-insensitive). " +
+              "Omit to search all ingested PDFs.",
+            )
+            .optional(),
         },
       },
-      async ({ cptCode, payerName, patientId }) => {
+      async ({ cptCode, payerName, patientId, payerFilter }) => {
         // Resolve patient ID from context if not provided
         if (!patientId) {
           patientId =
@@ -418,7 +434,11 @@ class PayerRequirementsTool implements IMcpTool {
         }
 
         // Query Chroma for payer-specific PDF evidence
-        const pdfEvidence = await queryChroma(cptCode, payerName);
+        const pdfEvidence = await queryChroma(
+          cptCode,
+          payerName,
+          payerFilter,
+        );
 
         // Format and return the structured response
         const response = formatResponse({
