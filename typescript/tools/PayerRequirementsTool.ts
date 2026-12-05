@@ -21,7 +21,6 @@ import { z } from "zod";
 import { FhirUtilities } from "../fhir-utilities";
 import { FhirClientInstance } from "../fhir-client";
 import { McpUtilities } from "../mcp-utilities";
-import { NullUtilities } from "../null-utilities";
 import { fhirR4 } from "@smile-cdr/fhirts";
 import { differenceInYears, isValid, parseISO } from "date-fns";
 import * as fs from "fs";
@@ -84,7 +83,6 @@ export interface CmsRules {
 // ---------------------------------------------------------------------------
 
 const CMS_RULES_PATH = path.resolve(__dirname, "../rules/cms_rules.json");
-const VECTORDB_DIR = path.resolve(__dirname, "../vectordb");
 const CHROMA_COLLECTION_NAME = "payer_policies";
 
 /**
@@ -161,70 +159,61 @@ export const splitReferences = (pdfReference: string): string[] =>
  * Returns TOP_K_RESULTS chunks with their citation metadata.
  */
 
+/** Chunk metadata as ingest.ts stores it in Chroma. */
+type ChunkMetadata = Chunk["metadata"] & { payer?: string; payerKey?: string };
+
 export const queryChroma = async (
   cptCode: string,
   payerName: string,
   payerFilter?: string,
 ): Promise<{ content: string; citation: string }[]> => {
-
   try {
-    const { ChromaClient } = await import("chromadb");
+    const { ChromaClient, IncludeEnum } = await import("chromadb");
 
     const client = new ChromaClient({ host: "localhost", port: 8000 });
 
     // Check if collection exists
     const collections = await client.listCollections();
     const collectionExists = collections.some(
-      (c: any) => c.name === CHROMA_COLLECTION_NAME,
+      (c) => c.name === CHROMA_COLLECTION_NAME,
     );
 
     if (!collectionExists) {
       return [];
     }
 
-    const { IncludeEnum } = await import("chromadb");
-const collection = await client.getCollection({
-  name: CHROMA_COLLECTION_NAME,
-  embeddingFunction: undefined,
-  metadata: { description: "Payer policy PDF chunks for denial prediction" },
-});
+    const collection = await client.getCollection({
+      name: CHROMA_COLLECTION_NAME,
+      embeddingFunction: undefined,
+    });
 
     // Build a natural language query that captures what we're looking for
     // e.g. "BCBS modifier requirements for CPT 99396 preventive visit"
     const queryText = `${payerName} requirements rules coverage for CPT code ${cptCode}`;
     const queryEmbedding = await getEmbedding(queryText);
 
-    const results = await collection.query({
+    const results = await collection.query<ChunkMetadata>({
       queryEmbeddings: [queryEmbedding],
       nResults: TOP_K_RESULTS,
       ...(payerFilter
         ? { where: { payerKey: normalizePayer(payerFilter) } }
         : {}),
-      include: ["documents", "metadatas"] as any,
+      include: [IncludeEnum.documents, IncludeEnum.metadatas],
     });
 
-    if (!results.documents?.[0]) return [];
+    const documents = results.documents[0] ?? [];
+    const metadatas = results.metadatas[0] ?? [];
 
-    // Map results into { content, citation } pairs
-    return results.documents[0].map((doc: string, index: number) => {
-      const metadata = results.metadatas[0][index] as {
-        sourcePdf: string;
-        pageNumber: number;
-        sectionTitle: string;
-        chunkIndex: number;
-        totalChunks: number;
-      };
+    // Map results into { content, citation } pairs, skipping incomplete rows
+    const evidence: { content: string; citation: string }[] = [];
+    documents.forEach((doc, index) => {
+      const metadata = metadatas[index];
+      if (doc === null || !metadata) return;
 
-      const chunk: Chunk = {
-        content: doc,
-        metadata,
-      };
-
-      return {
-        content: doc,
-        citation: formatCitation(chunk),
-      };
+      const chunk: Chunk = { content: doc, metadata };
+      evidence.push({ content: doc, citation: formatCitation(chunk) });
     });
+    return evidence;
   } catch {
     // Chroma query failure should never crash the MCP server
     return [];
@@ -498,12 +487,12 @@ export const formatResponse = (params: {
       `Ingest ${payerName} policy PDFs with ingest.ts to add them.`,
     );
   } else {
-    for (let i = 0; i < pdfEvidence.length; i++) {
+    pdfEvidence.forEach((evidence, i) => {
       lines.push(`Evidence ${i + 1}:`);
-      lines.push(`  Citation: ${pdfEvidence[i].citation}`);
-      lines.push(`  Excerpt: ${pdfEvidence[i].content.substring(0, 300).trim()}...`);
+      lines.push(`  Citation: ${evidence.citation}`);
+      lines.push(`  Excerpt: ${evidence.content.substring(0, 300).trim()}...`);
       lines.push("");
-    }
+    });
   }
 
   // Commonly billed with
