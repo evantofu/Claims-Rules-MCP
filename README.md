@@ -94,7 +94,7 @@ npx tsx ingest.ts pdfs/bcbs                       # payer name defaults to the f
 npx tsx ingest.ts ~/policies/aetna --payer Aetna  # or name the payer explicitly
 ```
 
-The ingestion script extracts text, creates chunks sized to the embedding model's 256-token input, embeds them locally, and stores them in the `payer_policies` collection with citation metadata and the payer name. Re-running it for a folder replaces that payer's earlier chunks for the same files. `GetPayerRequirements` accepts an optional `payerFilter` to search only one payer's PDFs; the comparison ignores case and punctuation. Ingestion and querying must use the same embedding model. Review document dates and payer relevance before treating retrieved text as applicable evidence.
+The ingestion script extracts text, creates chunks sized to the embedding model's 256-token input, embeds them locally, and stores them in the `payer_policies` collection with citation metadata and the payer name. Re-running it for a folder replaces that payer's earlier chunks for the same files. The Chroma data in `typescript/vectordb/` is local and not committed, so build it after cloning. `GetPayerRequirements` accepts an optional `payerFilter` to search only one payer's PDFs; the comparison ignores case and punctuation. Ingestion and querying must use the same embedding model. Review document dates and payer relevance before treating retrieved text as applicable evidence.
 
 ## Available tools
 
