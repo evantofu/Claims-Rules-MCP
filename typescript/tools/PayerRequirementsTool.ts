@@ -26,6 +26,7 @@ import { fhirR4 } from "@smile-cdr/fhirts";
 import * as fs from "fs";
 import * as path from "path";
 import { formatCitation, Chunk } from "../chunker";
+import { getEmbedding } from "../embedding";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -107,29 +108,11 @@ const getCmsRules = (): CmsRules => {
 /**
  * Queries Chroma for payer-specific PDF evidence relevant to a CPT code.
  *
- * CRITICAL: Must use the same embedding model as ingest.ts
- * (Xenova/all-MiniLM-L6-v2) — mismatched models produce meaningless scores.
+ * Uses getEmbedding from embedding.ts, the same model ingest.ts uses;
+ * mismatched models produce meaningless scores.
  *
  * Returns TOP_K_RESULTS chunks with their citation metadata.
  */
-let embedder: any = null;
-
-const getEmbedding = async (text: string): Promise<number[]> => {
-  if (!embedder) {
-    const { pipeline } = await import("@xenova/transformers");
-    embedder = await pipeline(
-      "feature-extraction",
-      "Xenova/all-MiniLM-L6-v2",
-    );
-  }
-
-  const output = await embedder(text, {
-    pooling: "mean",
-    normalize: true,
-  });
-
-  return Array.from(output.data) as number[];
-};
 
 const queryChroma = async (
   cptCode: string,

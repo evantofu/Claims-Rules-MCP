@@ -10,7 +10,7 @@
  * utility only. The MCP server only reads from Chroma — it never writes.
  *
  * Usage:
- *   npx ts-node ingest.ts
+ *   npx tsx ingest.ts
  *
  * Prerequisites:
  *   npm install pdfjs-dist chromadb @xenova/transformers
@@ -22,12 +22,12 @@
 import * as fs from "fs";
 import * as path from "path";
 import { chunkPdf, PdfPage, Chunk } from "./chunker";
-
-// Minimal type for pdfjs text items
-interface TextItem {
-  str: string;
-  transform: number[];
-}
+import { reassemblePageText, TextItem } from "./pdf-text";
+import {
+  EMBEDDING_MAX_TOKENS,
+  getEmbedding,
+  getTokenCounter,
+} from "./embedding";
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -81,68 +81,14 @@ const extractPagesFromPdf = async (filePath: string): Promise<PdfPage[]> => {
   return pages;
 };
 
-/**
- * Reassembles pdfjs text items into human-readable lines.
- *
- * pdfjs returns individual positioned text fragments. Items on the same
- * line share similar Y coordinates. We group and join them, then separate
- * lines with newlines — critical for section heading detection in chunker.ts.
- */
-const reassemblePageText = (items: TextItem[]): string => {
-  if (!items || items.length === 0) return "";
-
-  const lineMap = new Map<number, string[]>();
-
-  for (const item of items) {
-    if (!item.str) continue;
-    const yKey = Math.round((item.transform[5] ?? 0) / 2) * 2;
-    if (!lineMap.has(yKey)) {
-      lineMap.set(yKey, []);
-    }
-    lineMap.get(yKey)!.push(item.str);
-  }
-
-  const sortedKeys = Array.from(lineMap.keys()).sort((a, b) => b - a);
-
-  return sortedKeys
-    .map((key) => lineMap.get(key)!.join(" ").trim())
-    .filter((line) => line.length > 0)
-    .join("\n");
-};
-
-// ---------------------------------------------------------------------------
-// Embedding
-// ---------------------------------------------------------------------------
-
-/**
- * Generates a text embedding using a local model (no API key required).
- * Model downloads ~25MB on first run and caches locally.
- *
- * IMPORTANT: PayerRequirementsTool.ts must use the SAME model at query time.
- */
-let embedder: any = null;
-
-const getEmbedding = async (text: string): Promise<number[]> => {
-  if (!embedder) {
-    const { pipeline } = await import("@xenova/transformers");
-    embedder = await pipeline("feature-extraction", "Xenova/all-MiniLM-L6-v2");
-  }
-
-  const output = await embedder(text, {
-    pooling: "mean",
-    normalize: true,
-  });
-
-  return Array.from(output.data) as number[];
-};
-
 // ---------------------------------------------------------------------------
 // Chroma Storage
 // ---------------------------------------------------------------------------
 
 /**
  * Stores chunks in Chroma with embeddings and citation metadata.
- * Uses upsert — safe to re-run without creating duplicates.
+ * Chunks previously stored for the same PDF are deleted first, so re-running
+ * after a chunking change leaves no stale chunks behind.
  */
 const storeChunksInChroma = async (
   chunks: Chunk[],
@@ -152,11 +98,13 @@ const storeChunksInChroma = async (
 
   const client = new ChromaClient({ host: "localhost", port: 8000 });
 
-const collection = await client.getOrCreateCollection({
-  name: CHROMA_COLLECTION_NAME,
-  embeddingFunction: undefined,
-  metadata: { description: "Payer policy PDF chunks for denial prediction" },
-});
+  const collection = await client.getOrCreateCollection({
+    name: CHROMA_COLLECTION_NAME,
+    embeddingFunction: undefined,
+    metadata: { description: "Payer policy PDF chunks for denial prediction" },
+  });
+
+  await collection.delete({ where: { sourcePdf: pdfName } });
 
   console.log(`  Embedding and storing ${chunks.length} chunks...`);
 
@@ -176,11 +124,8 @@ const collection = await client.getOrCreateCollection({
       // Guard against undefined — satisfies TypeScript strict mode
       if (!chunk) continue;
 
-      const safeSection = chunk.metadata.sectionTitle
-        .replace(/[^a-zA-Z0-9]/g, "_")
-        .substring(0, 50);
-
-      const id = `${pdfName}__${safeSection}__${chunk.metadata.chunkIndex}`;
+      // Position in the whole PDF, so repeated section titles cannot collide.
+      const id = `${pdfName}__${i + j}`;
       const embedding = await getEmbedding(chunk.content);
 
       ids.push(id);
@@ -214,7 +159,9 @@ const main = async (): Promise<void> => {
 
   if (!fs.existsSync(PDFS_DIR)) {
     console.error(`ERROR: pdfs/ directory not found at ${PDFS_DIR}`);
-    console.error("Create the directory and add your payer PDFs before running.");
+    console.error(
+      "Create the directory and add your payer PDFs before running.",
+    );
     process.exit(1);
   }
 
@@ -244,7 +191,10 @@ const main = async (): Promise<void> => {
       console.log(`  Extracted ${pages.length} pages`);
 
       console.log("  Chunking...");
-      const chunks = chunkPdf(pages, pdfFile);
+      const chunks = chunkPdf(pages, pdfFile, {
+        countTokens: await getTokenCounter(),
+        maxTokens: EMBEDDING_MAX_TOKENS,
+      });
       console.log(`  Produced ${chunks.length} chunks`);
 
       await storeChunksInChroma(chunks, pdfFile);
@@ -258,7 +208,9 @@ const main = async (): Promise<void> => {
   console.log("=== Ingestion Complete ===");
   console.log(`Chroma database written to: ${VECTORDB_DIR}`);
   console.log(`Collection name: ${CHROMA_COLLECTION_NAME}`);
-  console.log("\nNext step: Start the MCP server and test PayerRequirementsTool.");
+  console.log(
+    "\nNext step: Start the MCP server and test PayerRequirementsTool.",
+  );
 };
 
 main().catch((error) => {

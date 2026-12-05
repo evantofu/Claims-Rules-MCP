@@ -40,10 +40,25 @@ export interface Chunk {
 // Configuration
 // ---------------------------------------------------------------------------
 
-const MAX_TOKENS_PER_CHUNK = 600;
+/** Hard cap on chunk size, measured with estimateTokens. */
+export const MAX_TOKENS_PER_CHUNK = 600;
 
-const estimateTokens = (text: string): number =>
-  Math.ceil(text.trim().split(/\s+/).length * 1.3);
+export const estimateTokens = (text: string): number => {
+  const trimmed = text.trim();
+  if (!trimmed) return 0;
+  return Math.ceil(trimmed.split(/\s+/).length * 1.3);
+};
+
+export interface ChunkOptions {
+  /**
+   * Exact token counter for the embedding model (see embedding.ts). When given,
+   * every chunk must also satisfy countTokens(chunk) <= maxTokens, so the
+   * model embeds the whole chunk instead of truncating it.
+   */
+  countTokens?: (text: string) => number;
+  /** Limit applied to countTokens. Defaults to MAX_TOKENS_PER_CHUNK. */
+  maxTokens?: number;
+}
 
 // ---------------------------------------------------------------------------
 // Section Detection
@@ -67,122 +82,199 @@ const isSectionHeading = (line: string): boolean => {
 // Core Chunking Logic
 // ---------------------------------------------------------------------------
 
-const splitSectionIntoChunks = (
-  sectionText: string,
-  sectionTitle: string,
-  pageNumber: number,
-  sourcePdf: string,
-): Chunk[] => {
-  const trimmed = sectionText.trim();
-  if (!trimmed) return [];
+interface Line {
+  text: string;
+  pageNumber: number;
+}
 
-  if (estimateTokens(trimmed) <= MAX_TOKENS_PER_CHUNK) {
+/** A piece of section text, with the separator that joins it to the previous piece. */
+interface Unit {
+  text: string;
+  pageNumber: number;
+  separator: string;
+}
+
+const makeFits = (options: ChunkOptions) => {
+  const { countTokens, maxTokens = MAX_TOKENS_PER_CHUNK } = options;
+  return (text: string): boolean =>
+    estimateTokens(text) <= MAX_TOKENS_PER_CHUNK &&
+    (!countTokens || countTokens(text) <= maxTokens);
+};
+
+/**
+ * Splits text that is too large on its own into pieces that each fit,
+ * trying sentence boundaries first, then words, then characters.
+ */
+const splitOversized = (
+  text: string,
+  pageNumber: number,
+  separator: string,
+  fits: (text: string) => boolean,
+): Unit[] => {
+  if (fits(text)) return [{ text, pageNumber, separator }];
+
+  const sentences = text.split(/(?<=[.!?;])\s+/).filter((s) => s.length > 0);
+  if (sentences.length > 1) {
+    return sentences.flatMap((sentence, i) =>
+      splitOversized(sentence, pageNumber, i === 0 ? separator : " ", fits),
+    );
+  }
+
+  const words = text.split(/\s+/).filter((w) => w.length > 0);
+  if (words.length > 1) {
+    const mid = Math.ceil(words.length / 2);
     return [
-      {
-        content: trimmed,
-        metadata: { sourcePdf, pageNumber, sectionTitle, chunkIndex: 0, totalChunks: 1 },
-      },
+      ...splitOversized(
+        words.slice(0, mid).join(" "),
+        pageNumber,
+        separator,
+        fits,
+      ),
+      ...splitOversized(words.slice(mid).join(" "), pageNumber, " ", fits),
     ];
   }
 
-  const paragraphs = trimmed
-    .split(/\n\s*\n/)
-    .map((p) => p.trim())
-    .filter((p) => p.length > 0);
-
-  const subChunks: string[] = [];
-  let currentChunk = "";
-
-  for (const paragraph of paragraphs) {
-    const combined = currentChunk ? `${currentChunk}\n\n${paragraph}` : paragraph;
-
-    if (estimateTokens(combined) <= MAX_TOKENS_PER_CHUNK) {
-      currentChunk = combined;
-    } else {
-      if (currentChunk) subChunks.push(currentChunk);
-      currentChunk = paragraph;
-    }
+  if (text.length > 1) {
+    const mid = Math.ceil(text.length / 2);
+    return [
+      ...splitOversized(text.slice(0, mid), pageNumber, separator, fits),
+      ...splitOversized(text.slice(mid), pageNumber, "", fits),
+    ];
   }
 
-  if (currentChunk) subChunks.push(currentChunk);
-
-  const totalChunks = subChunks.length;
-
-  return subChunks.map((content, index) => ({
-    content,
-    metadata: { sourcePdf, pageNumber, sectionTitle, chunkIndex: index, totalChunks },
-  }));
+  return [{ text, pageNumber, separator }];
 };
 
-// ---------------------------------------------------------------------------
-// Page-to-Section Mapper
-// ---------------------------------------------------------------------------
-
-const buildLinePageMap = (pages: PdfPage[]): Map<number, number> => {
-  const map = new Map<number, number>();
-  let lineIndex = 0;
-
-  for (const page of pages) {
-    const lines = page.text.split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      map.set(lineIndex + i, page.pageNumber);
+/**
+ * Breaks a section into units no larger than the limit, preferring paragraph
+ * boundaries (blank lines), then line boundaries, then sentences and words.
+ */
+const toUnits = (lines: Line[], fits: (text: string) => boolean): Unit[] => {
+  const paragraphs: Line[][] = [];
+  let current: Line[] = [];
+  for (const line of lines) {
+    if (line.text.trim() === "") {
+      if (current.length > 0) paragraphs.push(current);
+      current = [];
+    } else {
+      current.push(line);
     }
-    lineIndex += lines.length;
+  }
+  if (current.length > 0) paragraphs.push(current);
+
+  const units: Unit[] = [];
+  for (const paragraph of paragraphs) {
+    const first = paragraph[0];
+    if (!first) continue;
+    const text = paragraph.map((l) => l.text.trim()).join("\n");
+
+    if (fits(text)) {
+      units.push({ text, pageNumber: first.pageNumber, separator: "\n\n" });
+      continue;
+    }
+
+    paragraph.forEach((line, i) => {
+      units.push(
+        ...splitOversized(
+          line.text.trim(),
+          line.pageNumber,
+          i === 0 ? "\n\n" : "\n",
+          fits,
+        ),
+      );
+    });
   }
 
-  return map;
+  return units;
+};
+
+const splitSectionIntoChunks = (
+  lines: Line[],
+  sectionTitle: string,
+  sourcePdf: string,
+  fits: (text: string) => boolean,
+): Chunk[] => {
+  const units = toUnits(lines, fits);
+  const pieces: { content: string; pageNumber: number }[] = [];
+  let current: { content: string; pageNumber: number } | null = null;
+
+  for (const unit of units) {
+    if (current) {
+      const combined = `${current.content}${unit.separator}${unit.text}`;
+      if (fits(combined)) {
+        current.content = combined;
+        continue;
+      }
+      pieces.push(current);
+    }
+    current = { content: unit.text, pageNumber: unit.pageNumber };
+  }
+  if (current) pieces.push(current);
+
+  const totalChunks = pieces.length;
+  return pieces.map((piece, index) => ({
+    content: piece.content,
+    metadata: {
+      sourcePdf,
+      pageNumber: piece.pageNumber,
+      sectionTitle,
+      chunkIndex: index,
+      totalChunks,
+    },
+  }));
 };
 
 // ---------------------------------------------------------------------------
 // Main Export
 // ---------------------------------------------------------------------------
 
-export const chunkPdf = (pages: PdfPage[], sourcePdf: string): Chunk[] => {
-  const allLines: string[] = [];
-  for (const page of pages) {
-    allLines.push(...page.text.split("\n"));
-  }
+/**
+ * Splits extracted PDF pages into section-aware chunks. Every chunk is at most
+ * MAX_TOKENS_PER_CHUNK by estimate and, when options.countTokens is given, at
+ * most options.maxTokens by that counter. Each chunk's pageNumber is the page
+ * its first line came from.
+ */
+export const chunkPdf = (
+  pages: PdfPage[],
+  sourcePdf: string,
+  options: ChunkOptions = {},
+): Chunk[] => {
+  const fits = makeFits(options);
 
-  const linePageMap = buildLinePageMap(pages);
+  // Page boundaries are treated as paragraph breaks.
+  const allLines: Line[] = [];
+  for (const page of pages) {
+    allLines.push({ text: "", pageNumber: page.pageNumber });
+    for (const text of page.text.split("\n")) {
+      allLines.push({ text, pageNumber: page.pageNumber });
+    }
+  }
 
   const chunks: Chunk[] = [];
   let currentSectionTitle = "Preamble";
-  let currentSectionLines: string[] = [];
-  let currentSectionStartLine = 0;
+  let currentSectionLines: Line[] = [];
 
-  // Fix 1: remove unused `upToLine` parameter — flushSection uses closure vars only
   const flushSection = () => {
-    const sectionText = currentSectionLines.join("\n");
-    const pageNumber = linePageMap.get(currentSectionStartLine) ?? 1;
-    const sectionChunks = splitSectionIntoChunks(
-      sectionText,
-      currentSectionTitle,
-      pageNumber,
-      sourcePdf,
+    chunks.push(
+      ...splitSectionIntoChunks(
+        currentSectionLines,
+        currentSectionTitle,
+        sourcePdf,
+        fits,
+      ),
     );
-    chunks.push(...sectionChunks);
   };
 
-  for (let i = 0; i < allLines.length; i++) {
-    // Fix 2 & 3: noUncheckedIndexedAccess — guard against undefined before use
-    const line = allLines[i];
-    if (line === undefined) continue;
-
-    if (isSectionHeading(line)) {
-      if (currentSectionLines.length > 0) {
-        flushSection();
-      }
-      currentSectionTitle = line.trim();
+  for (const line of allLines) {
+    if (isSectionHeading(line.text)) {
+      flushSection();
+      currentSectionTitle = line.text.trim();
       currentSectionLines = [];
-      currentSectionStartLine = i;
     } else {
       currentSectionLines.push(line);
     }
   }
-
-  if (currentSectionLines.length > 0) {
-    flushSection();
-  }
+  flushSection();
 
   return chunks;
 };
