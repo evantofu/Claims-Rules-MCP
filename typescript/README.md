@@ -42,7 +42,7 @@ This populates the `payer_policies` collection with embeddings, citation metadat
 - `index.ts` starts the server and registers the tools exported by `tools/index.ts`.
 - `tools/PayerRequirementsTool.ts` combines `rules/cms_rules.json` with Chroma results.
 - `chunker.ts` preserves source metadata for citations.
-- The `npm test` script is currently a placeholder.
+- `npm run check` runs `tsc --noEmit`, `eslint .`, and the unit tests in `tests/` (`npm test`).
 
 For VS Code debugging, open `index.ts`, select the checked-in **tsx** launch configuration, and start debugging. Ensure the port in your caller matches the process's port.
 

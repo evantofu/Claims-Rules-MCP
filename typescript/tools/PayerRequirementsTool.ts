@@ -101,12 +101,27 @@ const TOP_K_RESULTS = 3;
  */
 let cmsRulesCache: CmsRules | null = null;
 
-const getCmsRules = (): CmsRules => {
+export const getCmsRules = (): CmsRules => {
   if (!cmsRulesCache) {
     const raw = fs.readFileSync(CMS_RULES_PATH, "utf-8");
     cmsRulesCache = JSON.parse(raw) as CmsRules;
   }
   return cmsRulesCache;
+};
+
+/**
+ * Looks up a code in cms_rules.json. Surrounding whitespace and letter case
+ * are ignored, so " g0438" finds "G0438".
+ */
+export const findCptRule = (
+  rules: CmsRules,
+  cptCode: string,
+): { code: string; rule: CptRule } | null => {
+  const code = cptCode.trim().toUpperCase();
+  const rule = Object.prototype.hasOwnProperty.call(rules.cpt_codes, code)
+    ? rules.cpt_codes[code]
+    : undefined;
+  return rule ? { code, rule } : null;
 };
 
 // ---------------------------------------------------------------------------
@@ -573,8 +588,8 @@ class PayerRequirementsTool implements IMcpTool {
         }
 
         // Look up the CPT code
-        const cmsRule = cmsRules.cpt_codes[cptCode];
-        if (!cmsRule) {
+        const found = findCptRule(cmsRules, cptCode);
+        if (!found) {
           return McpUtilities.createTextResponse(
             `CPT code ${cptCode} is not in the CMS rules database. ` +
             `Currently supported codes: ${Object.keys(cmsRules.cpt_codes).join(", ")}. ` +
@@ -583,19 +598,21 @@ class PayerRequirementsTool implements IMcpTool {
           );
         }
 
+        const { code, rule: cmsRule } = found;
+
         // Read the patient's age for the eligibility check, if FHIR allows
         const ageCheck = await getPatientAgeCheck(req, patientId);
 
         // Query Chroma for payer-specific PDF evidence
         const pdfEvidence = await queryChroma(
-          cptCode,
+          code,
           payerName,
           payerFilter,
         );
 
         // Format and return the structured response
         const response = formatResponse({
-          cptCode,
+          cptCode: code,
           payerName,
           cmsRule,
           ageCheck,

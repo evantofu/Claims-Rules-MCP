@@ -130,6 +130,6 @@ The claims-specific payer tool is implemented in TypeScript. This project extend
 
 ## Development notes
 
-The `npm test` script is a placeholder and is not an automated test suite. The companion repository contains the claims evaluation workflow. This is a research prototype with limited rule and document coverage, not a comprehensive or authoritative payer-policy service.
+From `typescript/`, `npm run check` runs the type check, lint, and the unit tests (`npm test`, Node's built-in test runner). The tests cover the chunker, CPT code lookup, Medicare coverage, and eligibility output when no FHIR server is available; they do not need Chroma or the embedding model. The companion repository contains the claims evaluation workflow. This is a research prototype with limited rule and document coverage, not a comprehensive or authoritative payer-policy service.
 
 For TypeScript-specific instructions, see [typescript/README.md](typescript/README.md). The project also follows the [SHARP-on-MCP extension](https://www.sharponmcp.com/) used by Prompt Opinion.

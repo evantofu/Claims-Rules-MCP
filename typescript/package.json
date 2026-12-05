@@ -5,7 +5,10 @@
   "main": "index.ts",
   "scripts": {
     "start": "npx tsx index.ts",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "tsx --test \"tests/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "check": "npm run typecheck && npm run lint && npm test"
   },
   "repository": {
     "type": "git",
