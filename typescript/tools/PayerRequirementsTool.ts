@@ -23,6 +23,7 @@ import { FhirClientInstance } from "../fhir-client";
 import { McpUtilities } from "../mcp-utilities";
 import { NullUtilities } from "../null-utilities";
 import { fhirR4 } from "@smile-cdr/fhirts";
+import { differenceInYears, isValid, parseISO } from "date-fns";
 import * as fs from "fs";
 import * as path from "path";
 import { formatCitation, Chunk } from "../chunker";
@@ -234,27 +235,73 @@ const collection = await client.getCollection({
 // Patient Context Helpers
 // ---------------------------------------------------------------------------
 
+/** Result of trying to read the patient's age from FHIR. */
+export type AgeCheck =
+  | { status: "checked"; age: number }
+  | { status: "not_checked"; reason: string };
+
 /**
- * Fetches patient age from FHIR to run eligibility checks.
- * Mirrors the pattern from PatientAgeTool.ts.
+ * Reads the patient's age from FHIR for the eligibility check, and says why
+ * when it cannot: the response must never treat an unchecked age as eligible.
  */
-const getPatientAgeFromFhir = async (
+export const getPatientAgeCheck = async (
   req: Request,
-  patientId: string,
-): Promise<number | null> => {
+  patientId: string | undefined,
+): Promise<AgeCheck> => {
+  if (!FhirUtilities.getFhirContext(req)) {
+    return {
+      status: "not_checked",
+      reason:
+        "no FHIR server is available for this request (x-fhir-server-url header missing)",
+    };
+  }
+  if (!patientId) {
+    return {
+      status: "not_checked",
+      reason: "no patient ID was given or found in the FHIR context",
+    };
+  }
+
+  let patient: fhirR4.Patient | null;
   try {
-    const { differenceInYears, parseISO } = await import("date-fns");
-    const patient = await FhirClientInstance.read<fhirR4.Patient>(
+    patient = await FhirClientInstance.read<fhirR4.Patient>(
       req,
       `Patient/${patientId}`,
     );
-
-    if (!patient?.birthDate) return null;
-
-    const date = parseISO(patient.birthDate);
-    return differenceInYears(new Date(), date);
   } catch {
-    return null;
+    return {
+      status: "not_checked",
+      reason: "the FHIR server could not be reached or returned an error",
+    };
+  }
+
+  if (!patient) {
+    return {
+      status: "not_checked",
+      reason: `patient ${patientId} was not found on the FHIR server`,
+    };
+  }
+  if (!patient.birthDate) {
+    return { status: "not_checked", reason: "the patient record has no birth date" };
+  }
+
+  const birthDate = parseISO(patient.birthDate);
+  if (!isValid(birthDate)) {
+    return {
+      status: "not_checked",
+      reason: `the patient's birth date "${patient.birthDate}" could not be parsed`,
+    };
+  }
+
+  return { status: "checked", age: differenceInYears(new Date(), birthDate) };
+};
+
+/** Patient ID from the token or header, or undefined if absent or unreadable. */
+const getPatientIdFromContext = (req: Request): string | undefined => {
+  try {
+    return FhirUtilities.getPatientIdIfContextExists(req) ?? undefined;
+  } catch {
+    return undefined;
   }
 };
 
@@ -262,28 +309,90 @@ const getPatientAgeFromFhir = async (
 // Eligibility Check
 // ---------------------------------------------------------------------------
 
+export interface EligibilityAssessment {
+  verdict: "eligible" | "not_eligible" | "not_verified";
+  lines: string[];
+}
+
+const BLOCKING_COVERAGE = new Set(["not_covered", "not_applicable"]);
+
 /**
- * Runs CMS eligibility rules against patient age.
- * Returns a denial trigger if the patient doesn't qualify, null if they do.
+ * Combines payer coverage from cms_rules.json with the age check.
+ *
+ * The verdict is "eligible" only when the payer entry says "covered" and the
+ * patient's age was actually checked and is in range. A not_covered or
+ * not_applicable entry (e.g. Medicare for 99396) or an out-of-range age is
+ * "not_eligible"; anything left unchecked is "not_verified".
  */
-const checkEligibility = (
+export const assessEligibility = (
   rule: CptRule,
-  patientAge: number | null,
-): DenialTrigger | null => {
-  if (patientAge === null) return null; // Can't check without age — skip
+  payerName: string,
+  ageCheck: AgeCheck,
+): EligibilityAssessment => {
+  const lines: string[] = [];
+  const unchecked: string[] = [];
+  let blocked = false;
 
-  const { age_min, age_max } = rule.eligibility;
-
-  if (patientAge < age_min || (age_max !== null && patientAge > age_max)) {
-    return {
-      trigger: `Patient age ${patientAge} is outside the eligible range (${age_min}–${age_max ?? "∞"}) for this code`,
-      severity: "high",
-      logic_type: "hard_stop",
-      action: `Verify patient DOB and select the correct age-banded CPT code.`,
-    };
+  // Payer coverage
+  const key = resolvePayerEvidenceKey(rule, payerName);
+  const evidence = key ? rule.payer_evidence?.[key] : undefined;
+  if (!key || !evidence) {
+    lines.push(
+      `Payer coverage: NOT CHECKED. No payer_evidence entry for "${payerName}".`,
+    );
+    unchecked.push("payer coverage");
+  } else if (BLOCKING_COVERAGE.has(evidence.coverage)) {
+    blocked = true;
+    lines.push(
+      `[HARD STOP] Payer coverage (${key}): ${evidence.coverage}. ${evidence.note}`,
+    );
+  } else if (evidence.coverage === "covered") {
+    lines.push(`Payer coverage (${key}): covered`);
+  } else {
+    lines.push(
+      `Payer coverage (${key}): ${evidence.coverage}. Verify with the plan before billing.`,
+    );
+    unchecked.push(`payer coverage (${evidence.coverage})`);
   }
 
-  return null;
+  // Age
+  const { age_min, age_max } = rule.eligibility;
+  const range = `${age_min}–${age_max ?? "∞"}`;
+  if (ageCheck.status === "not_checked") {
+    lines.push(
+      `Age: NOT CHECKED, because ${ageCheck.reason}. This code requires age ${range}.`,
+    );
+    unchecked.push("patient age");
+  } else if (
+    ageCheck.age < age_min ||
+    (age_max !== null && ageCheck.age > age_max)
+  ) {
+    blocked = true;
+    lines.push(
+      `[HARD STOP] Patient age ${ageCheck.age} is outside the eligible range (${range}) for this code`,
+    );
+    lines.push(
+      "Action: Verify patient DOB and select the correct age-banded CPT code.",
+    );
+  } else {
+    lines.push(`Age: patient age ${ageCheck.age} is within ${range}`);
+  }
+
+  lines.push(
+    `Not checked by this tool: gender ${rule.eligibility.gender}, ` +
+    `${rule.eligibility.patient_status} patient, frequency ${rule.eligibility.frequency}`,
+  );
+
+  if (blocked) {
+    lines.push("Result: NOT ELIGIBLE. Resolve the hard stop above before billing.");
+    return { verdict: "not_eligible", lines };
+  }
+  if (unchecked.length > 0) {
+    lines.push(`Result: NOT VERIFIED. Not checked: ${unchecked.join(", ")}.`);
+    return { verdict: "not_verified", lines };
+  }
+  lines.push("Result: Eligible on payer coverage and patient age.");
+  return { verdict: "eligible", lines };
 };
 
 // ---------------------------------------------------------------------------
@@ -301,10 +410,10 @@ export const formatResponse = (params: {
   cptCode: string;
   payerName: string;
   cmsRule: CptRule;
-  eligibilityIssue: DenialTrigger | null;
+  ageCheck: AgeCheck;
   pdfEvidence: { content: string; citation: string }[];
 }): string => {
-  const { cptCode, payerName, cmsRule, eligibilityIssue, pdfEvidence } = params;
+  const { cptCode, payerName, cmsRule, ageCheck, pdfEvidence } = params;
 
   const lines: string[] = [];
 
@@ -317,16 +426,7 @@ export const formatResponse = (params: {
 
   // Eligibility
   lines.push("--- ELIGIBILITY ---");
-  if (eligibilityIssue) {
-    lines.push(`[HARD STOP] ${eligibilityIssue.trigger}`);
-    lines.push(`Action: ${eligibilityIssue.action}`);
-  } else {
-    lines.push(
-      `Eligible: Age range ${cmsRule.eligibility.age_min}–${cmsRule.eligibility.age_max ?? "∞"}, ` +
-      `${cmsRule.eligibility.gender}, ${cmsRule.eligibility.patient_status} patient`,
-    );
-    lines.push(`Frequency: ${cmsRule.eligibility.frequency}`);
-  }
+  lines.push(...assessEligibility(cmsRule, payerName, ageCheck).lines);
   lines.push("");
 
   // Modifiers
@@ -469,8 +569,7 @@ class PayerRequirementsTool implements IMcpTool {
       async ({ cptCode, payerName, patientId, payerFilter }) => {
         // Resolve patient ID from context if not provided
         if (!patientId) {
-          patientId =
-            FhirUtilities.getPatientIdIfContextExists(req) ?? undefined;
+          patientId = getPatientIdFromContext(req);
         }
 
         // Load CMS baseline rules
@@ -495,12 +594,8 @@ class PayerRequirementsTool implements IMcpTool {
           );
         }
 
-        // Run eligibility check if we have a patient ID
-        let eligibilityIssue: DenialTrigger | null = null;
-        if (patientId) {
-          const patientAge = await getPatientAgeFromFhir(req, patientId);
-          eligibilityIssue = checkEligibility(cmsRule, patientAge);
-        }
+        // Read the patient's age for the eligibility check, if FHIR allows
+        const ageCheck = await getPatientAgeCheck(req, patientId);
 
         // Query Chroma for payer-specific PDF evidence
         const pdfEvidence = await queryChroma(
@@ -514,7 +609,7 @@ class PayerRequirementsTool implements IMcpTool {
           cptCode,
           payerName,
           cmsRule,
-          eligibilityIssue,
+          ageCheck,
           pdfEvidence,
         });
 
