@@ -72,6 +72,14 @@ curl http://localhost:5000/hello-world
 
 The response should be `Hello World`. Tool calls use `/mcp`. If you omit `PORT`, `index.ts` defaults to 5001; keep the companion agent's `CLAIMS_MCP_URL` consistent with your choice.
 
+The server rejects requests whose `Host` header is not on its allowed list (DNS rebinding protection) and logs the list at startup. By default only `localhost`, `127.0.0.1`, and `[::1]` are allowed, or the hostname for `PO_ENV=dev`, `prod`, or `railway`. To serve another hostname, such as an ngrok tunnel or a deployed domain, list it in `ALLOWED_HOSTS`:
+
+```bash
+ALLOWED_HOSTS=my-tunnel.ngrok-free.dev,localhost PORT=5000 npm start
+```
+
+`ALLOWED_HOSTS` replaces the default list. Ports are ignored. `ALLOWED_HOSTS=*` turns the check off; use it only behind another layer that validates the host.
+
 ### 3. Start Chroma for document search
 
 In another terminal, from `Claims-Rules-MCP/typescript`:
@@ -123,6 +131,7 @@ The claims-specific payer tool is implemented in TypeScript. This project extend
 ## Troubleshooting
 
 - **The agent cannot connect:** check the server's port against `CLAIMS_MCP_URL`.
+- **Requests fail with `403 Invalid Host`:** add the hostname the client uses to `ALLOWED_HOSTS`.
 - **No policy evidence is returned:** start Chroma, ingest the PDFs, and check the `payer_policies` collection. Baseline rules can still be returned without retrieved evidence.
 - **Patient age is unavailable:** verify the FHIR headers and permissions. Age checks can be skipped when patient context is absent.
 - **A code is unsupported:** inspect `typescript/rules/cms_rules.json`; the bundled database covers a limited set.
