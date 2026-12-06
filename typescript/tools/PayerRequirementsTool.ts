@@ -21,11 +21,13 @@ import { z } from "zod";
 import { FhirUtilities } from "../fhir-utilities";
 import { FhirClientInstance } from "../fhir-client";
 import { McpUtilities } from "../mcp-utilities";
-import { NullUtilities } from "../null-utilities";
 import { fhirR4 } from "@smile-cdr/fhirts";
+import { differenceInYears, isValid, parseISO } from "date-fns";
 import * as fs from "fs";
 import * as path from "path";
 import { formatCitation, Chunk } from "../chunker";
+import { getEmbedding } from "../embedding";
+import { normalizePayer } from "../payer";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -46,7 +48,14 @@ interface Modifier {
   auto_apply: boolean;
 }
 
-interface CptRule {
+export interface PayerEvidenceEntry {
+  coverage: string;
+  cost_share?: string;
+  note: string;
+  pdf_reference: string;
+}
+
+export interface CptRule {
   description: string;
   category: string;
   eligibility: {
@@ -60,10 +69,11 @@ interface CptRule {
   denial_triggers: DenialTrigger[];
   requires_prior_auth: boolean;
   commonly_billed_with: string[];
+  payer_evidence?: Record<string, PayerEvidenceEntry>;
   notes: string;
 }
 
-interface CmsRules {
+export interface CmsRules {
   meta: Record<string, unknown>;
   cpt_codes: Record<string, CptRule>;
 }
@@ -73,7 +83,6 @@ interface CmsRules {
 // ---------------------------------------------------------------------------
 
 const CMS_RULES_PATH = path.resolve(__dirname, "../rules/cms_rules.json");
-const VECTORDB_DIR = path.resolve(__dirname, "../vectordb");
 const CHROMA_COLLECTION_NAME = "payer_policies";
 
 /**
@@ -92,13 +101,62 @@ const TOP_K_RESULTS = 3;
  */
 let cmsRulesCache: CmsRules | null = null;
 
-const getCmsRules = (): CmsRules => {
+export const getCmsRules = (): CmsRules => {
   if (!cmsRulesCache) {
     const raw = fs.readFileSync(CMS_RULES_PATH, "utf-8");
     cmsRulesCache = JSON.parse(raw) as CmsRules;
   }
   return cmsRulesCache;
 };
+
+/**
+ * Looks up a code in cms_rules.json. Surrounding whitespace and letter case
+ * are ignored, so " g0438" finds "G0438".
+ */
+export const findCptRule = (
+  rules: CmsRules,
+  cptCode: string,
+): { code: string; rule: CptRule } | null => {
+  const code = cptCode.trim().toUpperCase();
+  const rule = Object.prototype.hasOwnProperty.call(rules.cpt_codes, code)
+    ? rules.cpt_codes[code]
+    : undefined;
+  return rule ? { code, rule } : null;
+};
+
+// ---------------------------------------------------------------------------
+// Payer Evidence (cms_rules.json)
+// ---------------------------------------------------------------------------
+
+/**
+ * Payer names that map to a payer_evidence key in cms_rules.json, after
+ * normalizePayer. Medicare Advantage plans set their own policies, so they
+ * are deliberately not mapped to "medicare".
+ */
+const PAYER_EVIDENCE_ALIASES: Record<string, string[]> = {
+  medicare: ["medicare", "cms", "original_medicare", "medicare_part_b"],
+  bcbs: ["bcbs", "blue_cross_blue_shield", "blue_cross_and_blue_shield"],
+};
+
+export const resolvePayerEvidenceKey = (
+  rule: CptRule,
+  payerName: string,
+): string | null => {
+  const normalized = normalizePayer(payerName);
+  const keys = Object.keys(rule.payer_evidence ?? {});
+  for (const key of keys) {
+    const aliases = PAYER_EVIDENCE_ALIASES[key] ?? [key];
+    if (key === normalized || aliases.includes(normalized)) return key;
+  }
+  return null;
+};
+
+/** Splits a pdf_reference string into its individual references, unchanged. */
+export const splitReferences = (pdfReference: string): string[] =>
+  pdfReference
+    .split(";")
+    .map((ref) => ref.trim())
+    .filter((ref) => ref.length > 0);
 
 // ---------------------------------------------------------------------------
 // Chroma Query
@@ -107,90 +165,70 @@ const getCmsRules = (): CmsRules => {
 /**
  * Queries Chroma for payer-specific PDF evidence relevant to a CPT code.
  *
- * CRITICAL: Must use the same embedding model as ingest.ts
- * (Xenova/all-MiniLM-L6-v2) — mismatched models produce meaningless scores.
+ * Uses getEmbedding from embedding.ts, the same model ingest.ts uses;
+ * mismatched models produce meaningless scores.
+ *
+ * When payerFilter is given, only chunks ingested for that payer
+ * (ingest.ts --payer, compared after normalizePayer) are searched.
  *
  * Returns TOP_K_RESULTS chunks with their citation metadata.
  */
-let embedder: any = null;
 
-const getEmbedding = async (text: string): Promise<number[]> => {
-  if (!embedder) {
-    const { pipeline } = await import("@xenova/transformers");
-    embedder = await pipeline(
-      "feature-extraction",
-      "Xenova/all-MiniLM-L6-v2",
-    );
-  }
+/** Chunk metadata as ingest.ts stores it in Chroma. */
+type ChunkMetadata = Chunk["metadata"] & { payer?: string; payerKey?: string };
 
-  const output = await embedder(text, {
-    pooling: "mean",
-    normalize: true,
-  });
-
-  return Array.from(output.data) as number[];
-};
-
-const queryChroma = async (
+export const queryChroma = async (
   cptCode: string,
   payerName: string,
+  payerFilter?: string,
 ): Promise<{ content: string; citation: string }[]> => {
-
   try {
-    const { ChromaClient } = await import("chromadb");
+    const { ChromaClient, IncludeEnum } = await import("chromadb");
 
     const client = new ChromaClient({ host: "localhost", port: 8000 });
 
     // Check if collection exists
     const collections = await client.listCollections();
     const collectionExists = collections.some(
-      (c: any) => c.name === CHROMA_COLLECTION_NAME,
+      (c) => c.name === CHROMA_COLLECTION_NAME,
     );
 
     if (!collectionExists) {
       return [];
     }
 
-    const { IncludeEnum } = await import("chromadb");
-const collection = await client.getCollection({
-  name: CHROMA_COLLECTION_NAME,
-  embeddingFunction: undefined,
-  metadata: { description: "Payer policy PDF chunks for denial prediction" },
-});
+    const collection = await client.getCollection({
+      name: CHROMA_COLLECTION_NAME,
+      embeddingFunction: undefined,
+    });
 
     // Build a natural language query that captures what we're looking for
     // e.g. "BCBS modifier requirements for CPT 99396 preventive visit"
     const queryText = `${payerName} requirements rules coverage for CPT code ${cptCode}`;
     const queryEmbedding = await getEmbedding(queryText);
 
-    const results = await collection.query({
+    const results = await collection.query<ChunkMetadata>({
       queryEmbeddings: [queryEmbedding],
       nResults: TOP_K_RESULTS,
-      include: ["documents", "metadatas"] as any,
+      ...(payerFilter
+        ? { where: { payerKey: normalizePayer(payerFilter) } }
+        : {}),
+      include: [IncludeEnum.documents, IncludeEnum.metadatas],
     });
 
-    if (!results.documents?.[0]) return [];
+    const documents = results.documents[0] ?? [];
+    const metadatas = results.metadatas[0] ?? [];
 
-    // Map results into { content, citation } pairs
-    return results.documents[0].map((doc: string, index: number) => {
-      const metadata = results.metadatas[0][index] as {
-        sourcePdf: string;
-        pageNumber: number;
-        sectionTitle: string;
-        chunkIndex: number;
-        totalChunks: number;
-      };
+    // Map results into { content, citation } pairs, skipping incomplete rows
+    const evidence: { content: string; citation: string }[] = [];
+    documents.forEach((doc, index) => {
+      const metadata = metadatas[index];
+      if (doc === null || !metadata) return;
 
-      const chunk: Chunk = {
-        content: doc,
-        metadata,
-      };
-
-      return {
-        content: doc,
-        citation: formatCitation(chunk),
-      };
+      const chunk: Chunk = { content: doc, metadata };
+      evidence.push({ content: doc, citation: formatCitation(chunk) });
     });
+    return evidence;
   } catch {
     // Chroma query failure should never crash the MCP server
     return [];
@@ -201,27 +239,73 @@ const collection = await client.getCollection({
 // Patient Context Helpers
 // ---------------------------------------------------------------------------
 
+/** Result of trying to read the patient's age from FHIR. */
+export type AgeCheck =
+  | { status: "checked"; age: number }
+  | { status: "not_checked"; reason: string };
+
 /**
- * Fetches patient age from FHIR to run eligibility checks.
- * Mirrors the pattern from PatientAgeTool.ts.
+ * Reads the patient's age from FHIR for the eligibility check, and says why
+ * when it cannot: the response must never treat an unchecked age as eligible.
  */
-const getPatientAgeFromFhir = async (
+export const getPatientAgeCheck = async (
   req: Request,
-  patientId: string,
-): Promise<number | null> => {
+  patientId: string | undefined,
+): Promise<AgeCheck> => {
+  if (!FhirUtilities.getFhirContext(req)) {
+    return {
+      status: "not_checked",
+      reason:
+        "no FHIR server is available for this request (x-fhir-server-url header missing)",
+    };
+  }
+  if (!patientId) {
+    return {
+      status: "not_checked",
+      reason: "no patient ID was given or found in the FHIR context",
+    };
+  }
+
+  let patient: fhirR4.Patient | null;
   try {
-    const { differenceInYears, parseISO } = await import("date-fns");
-    const patient = await FhirClientInstance.read<fhirR4.Patient>(
+    patient = await FhirClientInstance.read<fhirR4.Patient>(
       req,
       `Patient/${patientId}`,
     );
-
-    if (!patient?.birthDate) return null;
-
-    const date = parseISO(patient.birthDate);
-    return differenceInYears(new Date(), date);
   } catch {
-    return null;
+    return {
+      status: "not_checked",
+      reason: "the FHIR server could not be reached or returned an error",
+    };
+  }
+
+  if (!patient) {
+    return {
+      status: "not_checked",
+      reason: `patient ${patientId} was not found on the FHIR server`,
+    };
+  }
+  if (!patient.birthDate) {
+    return { status: "not_checked", reason: "the patient record has no birth date" };
+  }
+
+  const birthDate = parseISO(patient.birthDate);
+  if (!isValid(birthDate)) {
+    return {
+      status: "not_checked",
+      reason: `the patient's birth date "${patient.birthDate}" could not be parsed`,
+    };
+  }
+
+  return { status: "checked", age: differenceInYears(new Date(), birthDate) };
+};
+
+/** Patient ID from the token or header, or undefined if absent or unreadable. */
+const getPatientIdFromContext = (req: Request): string | undefined => {
+  try {
+    return FhirUtilities.getPatientIdIfContextExists(req) ?? undefined;
+  } catch {
+    return undefined;
   }
 };
 
@@ -229,28 +313,90 @@ const getPatientAgeFromFhir = async (
 // Eligibility Check
 // ---------------------------------------------------------------------------
 
+export interface EligibilityAssessment {
+  verdict: "eligible" | "not_eligible" | "not_verified";
+  lines: string[];
+}
+
+const BLOCKING_COVERAGE = new Set(["not_covered", "not_applicable"]);
+
 /**
- * Runs CMS eligibility rules against patient age.
- * Returns a denial trigger if the patient doesn't qualify, null if they do.
+ * Combines payer coverage from cms_rules.json with the age check.
+ *
+ * The verdict is "eligible" only when the payer entry says "covered" and the
+ * patient's age was actually checked and is in range. A not_covered or
+ * not_applicable entry (e.g. Medicare for 99396) or an out-of-range age is
+ * "not_eligible"; anything left unchecked is "not_verified".
  */
-const checkEligibility = (
+export const assessEligibility = (
   rule: CptRule,
-  patientAge: number | null,
-): DenialTrigger | null => {
-  if (patientAge === null) return null; // Can't check without age — skip
+  payerName: string,
+  ageCheck: AgeCheck,
+): EligibilityAssessment => {
+  const lines: string[] = [];
+  const unchecked: string[] = [];
+  let blocked = false;
 
-  const { age_min, age_max } = rule.eligibility;
-
-  if (patientAge < age_min || (age_max !== null && patientAge > age_max)) {
-    return {
-      trigger: `Patient age ${patientAge} is outside the eligible range (${age_min}–${age_max ?? "∞"}) for this code`,
-      severity: "high",
-      logic_type: "hard_stop",
-      action: `Verify patient DOB and select the correct age-banded CPT code.`,
-    };
+  // Payer coverage
+  const key = resolvePayerEvidenceKey(rule, payerName);
+  const evidence = key ? rule.payer_evidence?.[key] : undefined;
+  if (!key || !evidence) {
+    lines.push(
+      `Payer coverage: NOT CHECKED. No payer_evidence entry for "${payerName}".`,
+    );
+    unchecked.push("payer coverage");
+  } else if (BLOCKING_COVERAGE.has(evidence.coverage)) {
+    blocked = true;
+    lines.push(
+      `[HARD STOP] Payer coverage (${key}): ${evidence.coverage}. ${evidence.note}`,
+    );
+  } else if (evidence.coverage === "covered") {
+    lines.push(`Payer coverage (${key}): covered`);
+  } else {
+    lines.push(
+      `Payer coverage (${key}): ${evidence.coverage}. Verify with the plan before billing.`,
+    );
+    unchecked.push(`payer coverage (${evidence.coverage})`);
   }
 
-  return null;
+  // Age
+  const { age_min, age_max } = rule.eligibility;
+  const range = `${age_min}–${age_max ?? "∞"}`;
+  if (ageCheck.status === "not_checked") {
+    lines.push(
+      `Age: NOT CHECKED, because ${ageCheck.reason}. This code requires age ${range}.`,
+    );
+    unchecked.push("patient age");
+  } else if (
+    ageCheck.age < age_min ||
+    (age_max !== null && ageCheck.age > age_max)
+  ) {
+    blocked = true;
+    lines.push(
+      `[HARD STOP] Patient age ${ageCheck.age} is outside the eligible range (${range}) for this code`,
+    );
+    lines.push(
+      "Action: Verify patient DOB and select the correct age-banded CPT code.",
+    );
+  } else {
+    lines.push(`Age: patient age ${ageCheck.age} is within ${range}`);
+  }
+
+  lines.push(
+    `Not checked by this tool: gender ${rule.eligibility.gender}, ` +
+    `${rule.eligibility.patient_status} patient, frequency ${rule.eligibility.frequency}`,
+  );
+
+  if (blocked) {
+    lines.push("Result: NOT ELIGIBLE. Resolve the hard stop above before billing.");
+    return { verdict: "not_eligible", lines };
+  }
+  if (unchecked.length > 0) {
+    lines.push(`Result: NOT VERIFIED. Not checked: ${unchecked.join(", ")}.`);
+    return { verdict: "not_verified", lines };
+  }
+  lines.push("Result: Eligible on payer coverage and patient age.");
+  return { verdict: "eligible", lines };
 };
 
 // ---------------------------------------------------------------------------
@@ -264,14 +410,14 @@ const checkEligibility = (
  * Designed to be parseable as plain text — no JSON in the response
  * so the agent can embed it naturally in a clinical billing note.
  */
-const formatResponse = (params: {
+export const formatResponse = (params: {
   cptCode: string;
   payerName: string;
   cmsRule: CptRule;
-  eligibilityIssue: DenialTrigger | null;
+  ageCheck: AgeCheck;
   pdfEvidence: { content: string; citation: string }[];
 }): string => {
-  const { cptCode, payerName, cmsRule, eligibilityIssue, pdfEvidence } = params;
+  const { cptCode, payerName, cmsRule, ageCheck, pdfEvidence } = params;
 
   const lines: string[] = [];
 
@@ -284,16 +430,7 @@ const formatResponse = (params: {
 
   // Eligibility
   lines.push("--- ELIGIBILITY ---");
-  if (eligibilityIssue) {
-    lines.push(`[HARD STOP] ${eligibilityIssue.trigger}`);
-    lines.push(`Action: ${eligibilityIssue.action}`);
-  } else {
-    lines.push(
-      `Eligible: Age range ${cmsRule.eligibility.age_min}–${cmsRule.eligibility.age_max ?? "∞"}, ` +
-      `${cmsRule.eligibility.gender}, ${cmsRule.eligibility.patient_status} patient`,
-    );
-    lines.push(`Frequency: ${cmsRule.eligibility.frequency}`);
-  }
+  lines.push(...assessEligibility(cmsRule, payerName, ageCheck).lines);
   lines.push("");
 
   // Modifiers
@@ -330,20 +467,47 @@ const formatResponse = (params: {
   }
   lines.push("");
 
+  // Payer evidence from cms_rules.json, verbatim so the agent can quote it
+  const evidenceKey = resolvePayerEvidenceKey(cmsRule, payerName);
+  const evidence = evidenceKey ? cmsRule.payer_evidence?.[evidenceKey] : undefined;
+  if (evidenceKey && evidence) {
+    lines.push(
+      `--- PAYER EVIDENCE (rules/cms_rules.json → cpt_codes.${cptCode}.payer_evidence.${evidenceKey}) ---`,
+    );
+    lines.push(`Coverage: ${evidence.coverage}`);
+    if (evidence.cost_share) lines.push(`Cost share: ${evidence.cost_share}`);
+    lines.push(`Note: "${evidence.note}"`);
+    lines.push("References:");
+    for (const ref of splitReferences(evidence.pdf_reference)) {
+      lines.push(`  - ${ref}`);
+    }
+  } else {
+    lines.push("--- PAYER EVIDENCE (rules/cms_rules.json) ---");
+    const available = Object.keys(cmsRule.payer_evidence ?? {});
+    lines.push(
+      `No payer_evidence entry for "${payerName}" on CPT ${cptCode}. ` +
+      (available.length > 0
+        ? `Entries exist for: ${available.join(", ")}. `
+        : "") +
+      "Payer coverage was not checked.",
+    );
+  }
+  lines.push("");
+
   // Payer-specific PDF evidence
-  lines.push("--- PAYER-SPECIFIC EVIDENCE ---");
+  lines.push("--- PAYER POLICY PDF EXCERPTS (vectordb) ---");
   if (pdfEvidence.length === 0) {
     lines.push(
-      `No payer-specific PDF evidence found for ${payerName}. ` +
-      `Add ${payerName} policy PDFs to the pdfs/ directory and re-run ingest.ts.`,
+      `No policy PDF excerpts found for ${payerName}. ` +
+      `Ingest ${payerName} policy PDFs with ingest.ts to add them.`,
     );
   } else {
-    for (let i = 0; i < pdfEvidence.length; i++) {
+    pdfEvidence.forEach((evidence, i) => {
       lines.push(`Evidence ${i + 1}:`);
-      lines.push(`  Citation: ${pdfEvidence[i].citation}`);
-      lines.push(`  Excerpt: ${pdfEvidence[i].content.substring(0, 300).trim()}...`);
+      lines.push(`  Citation: ${evidence.citation}`);
+      lines.push(`  Excerpt: ${evidence.content.substring(0, 300).trim()}...`);
       lines.push("");
-    }
+    });
   }
 
   // Commonly billed with
@@ -396,13 +560,20 @@ class PayerRequirementsTool implements IMcpTool {
               "Used to run age-based eligibility checks against CMS rules.",
             )
             .optional(),
+          payerFilter: z
+            .string()
+            .describe(
+              "Optional. Only search policy PDFs ingested for this payer " +
+              "(the --payer name given to ingest.ts, case-insensitive). " +
+              "Omit to search all ingested PDFs.",
+            )
+            .optional(),
         },
       },
-      async ({ cptCode, payerName, patientId }) => {
+      async ({ cptCode, payerName, patientId, payerFilter }) => {
         // Resolve patient ID from context if not provided
         if (!patientId) {
-          patientId =
-            FhirUtilities.getPatientIdIfContextExists(req) ?? undefined;
+          patientId = getPatientIdFromContext(req);
         }
 
         // Load CMS baseline rules
@@ -417,8 +588,8 @@ class PayerRequirementsTool implements IMcpTool {
         }
 
         // Look up the CPT code
-        const cmsRule = cmsRules.cpt_codes[cptCode];
-        if (!cmsRule) {
+        const found = findCptRule(cmsRules, cptCode);
+        if (!found) {
           return McpUtilities.createTextResponse(
             `CPT code ${cptCode} is not in the CMS rules database. ` +
             `Currently supported codes: ${Object.keys(cmsRules.cpt_codes).join(", ")}. ` +
@@ -427,22 +598,24 @@ class PayerRequirementsTool implements IMcpTool {
           );
         }
 
-        // Run eligibility check if we have a patient ID
-        let eligibilityIssue: DenialTrigger | null = null;
-        if (patientId) {
-          const patientAge = await getPatientAgeFromFhir(req, patientId);
-          eligibilityIssue = checkEligibility(cmsRule, patientAge);
-        }
+        const { code, rule: cmsRule } = found;
+
+        // Read the patient's age for the eligibility check, if FHIR allows
+        const ageCheck = await getPatientAgeCheck(req, patientId);
 
         // Query Chroma for payer-specific PDF evidence
-        const pdfEvidence = await queryChroma(cptCode, payerName);
+        const pdfEvidence = await queryChroma(
+          code,
+          payerName,
+          payerFilter,
+        );
 
         // Format and return the structured response
         const response = formatResponse({
-          cptCode,
+          cptCode: code,
           payerName,
           cmsRule,
-          eligibilityIssue,
+          ageCheck,
           pdfEvidence,
         });
 

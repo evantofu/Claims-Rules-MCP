@@ -4,27 +4,20 @@ import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp";
 import { IMcpTool } from "./IMcpTool";
 import cors from "cors";
+import { resolveAllowedHosts } from "./allowed-hosts";
 
-const env = process.env["PO_ENV"]?.toString();
-const allowedHosts: string[] = [];
-
-switch (env) {
-  case "dev":
-    allowedHosts.push("ts.fhir-mcp.dev.promptopinion.ai");
-    break;
-  case "prod":
-    allowedHosts.push("ts.fhir-mcp.promptopinion.ai");
-    break;
-  case "railway":
-    allowedHosts.push("po-community-mcp-production-ffac.up.railway.app");
-    break;
-  default:
-    allowedHosts.push("localhost");
-    allowedHosts.push("wailsome-timesaving-gauge.ngrok-free.dev");
-}
+const hostPolicy = resolveAllowedHosts(process.env);
+console.log(
+  hostPolicy.mode === "any"
+    ? `Host check disabled (${hostPolicy.source})`
+    : `Allowed hosts (${hostPolicy.source}): ${hostPolicy.hosts.join(", ")}`,
+);
 
 const app = createMcpExpressApp({
   host: "0.0.0.0",
+  ...(hostPolicy.mode === "restricted"
+    ? { allowedHosts: hostPolicy.hosts }
+    : {}),
 });
 
 const port = process.env["PORT"] || 5001;

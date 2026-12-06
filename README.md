@@ -45,10 +45,10 @@ The code uses a local embedding model. Its first use downloads model files; a Ge
 ```bash
 git clone https://github.com/evantofu/Claims-Rules-MCP.git
 cd Claims-Rules-MCP/typescript
-npm install
+npm ci
 ```
 
-This repository does not currently include a TypeScript lockfile, so use `npm install` rather than `npm ci`.
+The TypeScript service has a committed lockfile (`typescript/package-lock.json`), so `npm ci` installs the exact dependency versions it records. Use `npm install` only when you mean to add or update dependencies, and commit the updated lockfile.
 
 ### 2. Start the MCP server
 
@@ -72,6 +72,14 @@ curl http://localhost:5000/hello-world
 
 The response should be `Hello World`. Tool calls use `/mcp`. If you omit `PORT`, `index.ts` defaults to 5001; keep the companion agent's `CLAIMS_MCP_URL` consistent with your choice.
 
+The server rejects requests whose `Host` header is not on its allowed list (DNS rebinding protection) and logs the list at startup. By default only `localhost`, `127.0.0.1`, and `[::1]` are allowed, or the hostname for `PO_ENV=dev`, `prod`, or `railway`. To serve another hostname, such as an ngrok tunnel or a deployed domain, list it in `ALLOWED_HOSTS`:
+
+```bash
+ALLOWED_HOSTS=my-tunnel.ngrok-free.dev,localhost PORT=5000 npm start
+```
+
+`ALLOWED_HOSTS` replaces the default list. Ports are ignored. `ALLOWED_HOSTS=*` turns the check off; use it only behind another layer that validates the host.
+
 ### 3. Start Chroma for document search
 
 In another terminal, from `Claims-Rules-MCP/typescript`:
@@ -87,13 +95,14 @@ The ingestion and query code expect Chroma at `localhost:8000`. See the [Chroma 
 
 ### 4. Index policy documents
 
-Place policy PDFs in `typescript/pdfs/`. With Chroma running, open another terminal in `Claims-Rules-MCP/typescript` and run:
+Put each payer's policy PDFs in a folder of their own. With Chroma running, open another terminal in `Claims-Rules-MCP/typescript` and run the script once per folder:
 
 ```bash
-npx tsx ingest.ts
+npx tsx ingest.ts pdfs/bcbs                       # payer name defaults to the folder name, "bcbs"
+npx tsx ingest.ts ~/policies/aetna --payer Aetna  # or name the payer explicitly
 ```
 
-The ingestion script extracts text, creates chunks with citation metadata, embeds them locally, and upserts them into the `payer_policies` collection. Ingestion and querying must use the same embedding model. Review document dates and payer relevance before treating retrieved text as applicable evidence.
+The ingestion script extracts text, creates chunks sized to the embedding model's 256-token input, embeds them locally, and stores them in the `payer_policies` collection with citation metadata and the payer name. Re-running it for a folder replaces that payer's earlier chunks for the same files. The Chroma data in `typescript/vectordb/` is local and not committed, so build it after cloning. `GetPayerRequirements` accepts an optional `payerFilter` to search only one payer's PDFs; the comparison ignores case and punctuation. Ingestion and querying must use the same embedding model. Review document dates and payer relevance before treating retrieved text as applicable evidence.
 
 ## Available tools
 
@@ -122,6 +131,7 @@ The claims-specific payer tool is implemented in TypeScript. This project extend
 ## Troubleshooting
 
 - **The agent cannot connect:** check the server's port against `CLAIMS_MCP_URL`.
+- **Requests fail with `403 Invalid Host`:** add the hostname the client uses to `ALLOWED_HOSTS`.
 - **No policy evidence is returned:** start Chroma, ingest the PDFs, and check the `payer_policies` collection. Baseline rules can still be returned without retrieved evidence.
 - **Patient age is unavailable:** verify the FHIR headers and permissions. Age checks can be skipped when patient context is absent.
 - **A code is unsupported:** inspect `typescript/rules/cms_rules.json`; the bundled database covers a limited set.
@@ -129,6 +139,6 @@ The claims-specific payer tool is implemented in TypeScript. This project extend
 
 ## Development notes
 
-The `npm test` script is a placeholder and is not an automated test suite. The companion repository contains the claims evaluation workflow. This is a research prototype with limited rule and document coverage, not a comprehensive or authoritative payer-policy service.
+From `typescript/`, `npm run check` runs the type check, lint, and the unit tests (`npm test`, Node's built-in test runner). The tests cover the chunker, CPT code lookup, Medicare coverage, and eligibility output when no FHIR server is available; they do not need Chroma or the embedding model. The companion repository contains the claims evaluation workflow. This is a research prototype with limited rule and document coverage, not a comprehensive or authoritative payer-policy service.
 
 For TypeScript-specific instructions, see [typescript/README.md](typescript/README.md). The project also follows the [SHARP-on-MCP extension](https://www.sharponmcp.com/) used by Prompt Opinion.

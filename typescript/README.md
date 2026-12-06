@@ -11,7 +11,7 @@ This directory contains the TypeScript MCP server used by [Claims AI Agent](http
 From this directory:
 
 ```bash
-npm install
+npm ci
 PORT=5000 npm start
 ```
 
@@ -29,20 +29,20 @@ Discover the tools and call `GetPayerRequirements` with `cptCode`, `payerName`, 
 
 ### 3. Add policy evidence
 
-Start Chroma at `localhost:8000`, place source PDFs in `pdfs/`, and run:
+Start Chroma at `localhost:8000` and ingest one folder of PDFs per payer:
 
 ```bash
-npx tsx ingest.ts
+npx tsx ingest.ts <folder> [--payer <name>]
 ```
 
-This populates the `payer_policies` collection with embeddings and citation metadata. The first embedding call may download the local model. Missing or outdated policy documents limit the returned evidence.
+This populates the `payer_policies` collection with embeddings, citation metadata, and the payer name (the folder name unless `--payer` is given). Pass `payerFilter` to `GetPayerRequirements` to search only that payer's PDFs. The first embedding call may download the local model. Missing or outdated policy documents limit the returned evidence.
 
 ## Development
 
 - `index.ts` starts the server and registers the tools exported by `tools/index.ts`.
 - `tools/PayerRequirementsTool.ts` combines `rules/cms_rules.json` with Chroma results.
 - `chunker.ts` preserves source metadata for citations.
-- The `npm test` script is currently a placeholder.
+- `npm run check` runs `tsc --noEmit`, `eslint .`, and the unit tests in `tests/` (`npm test`).
 
 For VS Code debugging, open `index.ts`, select the checked-in **tsx** launch configuration, and start debugging. Ensure the port in your caller matches the process's port.
 
