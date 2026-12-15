@@ -46,4 +46,13 @@ This populates the `payer_policies` collection with embeddings, citation metadat
 
 For VS Code debugging, open `index.ts`, select the checked-in **tsx** launch configuration, and start debugging. Ensure the port in your caller matches the process's port.
 
-See the [root README](../README.md) for prerequisites, Chroma installation, FHIR header names, the repository structure, and troubleshooting.
+See the [root README](../README.md) for prerequisites, Chroma installation, FHIR header names, and the repository structure.
+
+## Troubleshooting
+
+- **The agent cannot connect:** check the server's port against `CLAIMS_MCP_URL`.
+- **Requests fail with `403 Invalid Host`:** add the hostname the client uses to `ALLOWED_HOSTS`.
+- **No policy evidence is returned:** start Chroma, ingest the PDFs, and check the `payer_policies` collection. Baseline rules can still be returned without retrieved evidence.
+- **Patient age is unavailable:** verify the FHIR headers and permissions. Age checks can be skipped when patient context is absent.
+- **A code is unsupported:** inspect [`rules/cms_rules.json`](rules/cms_rules.json). The bundled database covers a limited set.
+- **Docker port forwarding fails:** the checked-in Compose file maps container port 5000 while the TypeScript source defaults to 5001. Set `PORT=5000` in that service before using the supplied mapping. The [local Node setup](../README.md#installation) sets it explicitly.
