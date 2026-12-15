@@ -118,17 +118,8 @@ The ingestion script extracts text, creates chunks sized to the embedding model'
 
 The claims-specific payer tool is implemented in TypeScript. This project extends the Prompt Opinion community MCP server; the .NET directory is not an equivalent implementation of every claims feature.
 
-## Troubleshooting
-
-- **The agent cannot connect:** check the server's port against `CLAIMS_MCP_URL`.
-- **Requests fail with `403 Invalid Host`:** add the hostname the client uses to `ALLOWED_HOSTS`.
-- **No policy evidence is returned:** start Chroma, ingest the PDFs, and check the `payer_policies` collection. Baseline rules can still be returned without retrieved evidence.
-- **Patient age is unavailable:** verify the FHIR headers and permissions. Age checks can be skipped when patient context is absent.
-- **A code is unsupported:** inspect `typescript/rules/cms_rules.json`; the bundled database covers a limited set.
-- **Docker port forwarding fails:** the checked-in Compose file maps container port 5000 while the TypeScript source defaults to 5001. Set `PORT=5000` in that service before using the supplied mapping. The local Node setup above sets it explicitly.
-
 ## Tests
 
 Run `npm run check` in `typescript/` for type checking, lint and unit tests. The suite covers chunk boundaries, CPT lookup, Medicare rules and missing FHIR context. It runs without Chroma or an embedding model.
 
-For TypeScript-specific instructions, see [typescript/README.md](typescript/README.md). The project also follows the [SHARP-on-MCP extension](https://www.sharponmcp.com/) used by Prompt Opinion.
+See the [TypeScript guide](typescript/README.md) for setup and [troubleshooting](typescript/README.md#troubleshooting). The project also follows the [SHARP-on-MCP extension](https://www.sharponmcp.com/) used by Prompt Opinion.
