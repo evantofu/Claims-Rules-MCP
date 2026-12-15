@@ -4,17 +4,11 @@ Claims Rules MCP is a TypeScript server that gives AI agents access to medical b
 
 [Devpost project](https://devpost.com/software/claims-ai-agent) · [Watch the agent demo](https://www.youtube.com/watch?v=X0_MR93zi7k) · [Companion claims agent](https://github.com/evantofu/Claims-Coding-Agent)
 
-## How to use
-
-This repository provides the tool service behind the Claims AI Agent demonstration. It is an MCP endpoint rather than a standalone chat interface.
-
-### 1. Connect an MCP client
+## Checking a procedure code
 
 Start the TypeScript service and connect your MCP-compatible client to `http://localhost:5000/mcp` using Streamable HTTP. The Python claims agent uses this address through its `CLAIMS_MCP_URL` setting.
 
-### 2. Request billing requirements
-
-Call `GetPayerRequirements` with a CPT code and payer name. For example, the tool accepts an object with this shape:
+Pass these arguments to `GetPayerRequirements` for a Medicare example.
 
 ```json
 {
@@ -23,13 +17,19 @@ Call `GetPayerRequirements` with a CPT code and payer name. For example, the too
 }
 ```
 
-This is a tool input, not a complete HTTP request. `patientId` is optional and can be used with authorized FHIR context for age-based checks.
+With authorized FHIR context, include `patientId` to check age eligibility. The server reports rule results separately from retrieved policy passages. Missing evidence leaves coverage unresolved.
 
-### 3. Inspect rules and citations
+## Available tools
 
-The tool returns text sections describing eligibility, modifiers, denial triggers, notes, and any retrieved policy evidence. The agent uses this information when preparing a coding summary. An unsupported code or missing policy evidence is not a successful coverage determination.
+| Tool | Purpose |
+|---|---|
+| `GetPayerRequirements` | Look up supported billing rules and retrieve policy evidence |
+| `GetPatientAge` | Read a patient's age from FHIR context |
+| `FindPatientId` | Find a patient by first and last name through FHIR |
 
-## Prerequisites
+FHIR tools read the `x-fhir-server-url`, `x-fhir-access-token`, and optional `x-patient-id` headers supplied by the caller. The Python agent's FHIR metadata and these MCP headers are separate interfaces; verify forwarding when wiring the services together.
+
+## Service dependencies
 
 - Node.js 20 or later, npm, and Git
 - A running Chroma server for policy-document search
@@ -104,16 +104,6 @@ npx tsx ingest.ts ~/policies/aetna --payer Aetna  # or name the payer explicitly
 
 The ingestion script extracts text, creates chunks sized to the embedding model's 256-token input, embeds them locally, and stores them in the `payer_policies` collection with citation metadata and the payer name. Re-running it for a folder replaces that payer's earlier chunks for the same files. The Chroma data in `typescript/vectordb/` is local and not committed, so build it after cloning. `GetPayerRequirements` accepts an optional `payerFilter` to search only one payer's PDFs; the comparison ignores case and punctuation. Ingestion and querying must use the same embedding model. Review document dates and payer relevance before treating retrieved text as applicable evidence.
 
-## Available tools
-
-| Tool | Purpose |
-|---|---|
-| `GetPayerRequirements` | Look up supported billing rules and retrieve policy evidence |
-| `GetPatientAge` | Read a patient's age from FHIR context |
-| `FindPatientId` | Find a patient by first and last name through FHIR |
-
-FHIR tools read the `x-fhir-server-url`, `x-fhir-access-token`, and optional `x-patient-id` headers supplied by the caller. The Python agent's FHIR metadata and these MCP headers are separate interfaces; verify forwarding when wiring the services together.
-
 ## Project structure
 
 | Path | Purpose |
@@ -137,8 +127,8 @@ The claims-specific payer tool is implemented in TypeScript. This project extend
 - **A code is unsupported:** inspect `typescript/rules/cms_rules.json`; the bundled database covers a limited set.
 - **Docker port forwarding fails:** the checked-in Compose file maps container port 5000 while the TypeScript source defaults to 5001. Set `PORT=5000` in that service before using the supplied mapping. The local Node setup above sets it explicitly.
 
-## Development notes
+## Tests
 
-From `typescript/`, `npm run check` runs the type check, lint, and the unit tests (`npm test`, Node's built-in test runner). The tests cover the chunker, CPT code lookup, Medicare coverage, and eligibility output when no FHIR server is available; they do not need Chroma or the embedding model. The companion repository contains the claims evaluation workflow. This is a research prototype with limited rule and document coverage, not a comprehensive or authoritative payer-policy service.
+Run `npm run check` in `typescript/` for type checking, lint and unit tests. The suite covers chunk boundaries, CPT lookup, Medicare rules and missing FHIR context. It runs without Chroma or an embedding model.
 
 For TypeScript-specific instructions, see [typescript/README.md](typescript/README.md). The project also follows the [SHARP-on-MCP extension](https://www.sharponmcp.com/) used by Prompt Opinion.
